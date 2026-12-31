@@ -286,9 +286,20 @@ class SettingsTests(unittest.TestCase):
                                   ('"SCHOOL"', '"SCHOOL.MAY"', "unknown kind of day"), ("agency_id", "agency", "agency"),
                                   ("[day_types]", "[day_types", "trasownik.toml"),
                                   ("[day_types]", "[poles]\n1 = [50, 19]\n[day_types]", "pole '1' needs"),
-                                  ("[day_types]", "[poles]\n1 = [50.0]\n[day_types]", "pole '1' needs")):
+                                  ("[day_types]", "[poles]\n1 = [50.0]\n[day_types]", "pole '1' needs"),
+                                  ("[day_types]", "[positions]\n1 = [50.0]\n[day_types]", "stop '1' needs")):
             with self.assertRaisesRegex(t.SettingsError, message):
                 load_settings(SETTINGS.replace(old, new))
+
+    def test_mistakes_in_closed_stops(self):
+        for closures, message in ((["stop_ids = [1]"], "list of strings"), (['stop_ids = "12"'], "list of strings"),
+                                  (['stop_ids = ["1"]\nexcept_lines = [7]'], "list of strings"),
+                                  (['stop_ids = ["1"]\ninsted = "2"'], "insted"), (['instead = "2"'], "stop_ids"),
+                                  (['stop_ids = ["1"]\ninstead = 2'], "2 cannot replace"),
+                                  (['stop_ids = ["1"]', 'stop_ids = ["2", "1"]'], "closed twice: .'1'"),
+                                  (['stop_ids = ["1"]\ninstead = "2"', 'stop_ids = ["2"]'], "'2' cannot replace")):
+            with self.assertRaisesRegex(t.SettingsError, message):
+                load_settings(SETTINGS + "".join(f"[[closed_stops]]\n{closure}\n" for closure in closures))
 
 
 class FeedTests(unittest.TestCase):
@@ -411,6 +422,51 @@ class FeedTests(unittest.TestCase):
         feed = self.build(rows, settings=SETTINGS.replace("[day_types]", "[poles]\n81 = [50.5, 19.5]\n[day_types]"))
         self.assertEqual([(r["stop_id"], r["stop_code"], r["stop_name"], r["stop_lat"], r["stop_lon"]) for r in feed["stops"]],
                          [("10", "80", "Rynek", "50.0", "19.0"), ("pole-81", "81", "Pogodna", "50.5", "19.5")])
+
+    def test_a_misplaced_stop_is_moved(self):
+        self.markers(("10", "1", "80", "Rynek"), ("11", "2", "81", "Pętla"))
+        self.line_with_poles("001_20260901", (1, 1, "Rynek", "10:00", 80), (0, 2, "Pętla", "10:05", 81))
+        feed = self.build(("001_20260901", "1", ""), settings=SETTINGS + "[positions]\n11 = [50.5, 19.5]\n99 = [50.0, 19.0]\n")
+        self.assertEqual([(r["stop_id"], r["stop_name"], r["stop_lat"], r["stop_lon"]) for r in feed["stops"]],
+                         [("10", "Rynek", "50.0", "19.0"), ("11", "Pętla", "50.5", "19.5")])
+
+    def closed(self, *calls, closure, version="001_20260901"):
+        """The (stop_id, stop_sequence) of a trip at some of the stops 1 to 5, and the feed."""
+        self.markers(*((str(n), str(n), str(n), f"Przystanek {n}") for n in range(1, 6)))
+        self.line_with_poles(version, *((n, n, f"Przystanek {n}", f"10:0{i}", n) for i, n in enumerate(calls)))
+        feed = self.build((version, "1", ""), settings=f"{SETTINGS}[[closed_stops]]\n{closure}\n")
+        return [(int(r["stop_id"]), int(r["stop_sequence"])) for r in feed["stop_times"]], feed
+
+    def test_a_closed_stop_is_replaced(self):
+        closure = 'stop_ids = ["2"]\ninstead = "4"\ninstead_at_start = "5"'
+        calls, feed = self.closed(1, 2, 3, closure=closure)
+        self.assertEqual(calls, [(1, 1), (4, 2), (3, 3)])
+        self.assertEqual([r["departure_time"] for r in feed["stop_times"]], ["10:00:00", "10:01:00", "10:02:00"])
+        self.assertEqual([r["stop_name"] for r in feed["stops"]], ["Przystanek 1", "Przystanek 3", "Przystanek 4"])
+        self.assertEqual(self.closed(2, 1, closure=closure)[0], [(5, 1), (1, 2)])
+        calls, feed = self.closed(1, 2, closure=closure)
+        self.assertEqual((calls, feed["trips"][0]["trip_headsign"]), ([(1, 1), (4, 2)], "Przystanek 4"))
+        # Without a stop of its own for the start
+        self.assertEqual(self.closed(2, 1, closure='stop_ids = ["2"]\ninstead = "4"')[0], [(4, 1), (1, 2)])
+
+    def test_a_closed_stop_is_left_out(self):
+        self.assertEqual(self.closed(1, 2, 3, closure='stop_ids = ["2"]')[0], [(1, 1), (3, 3)])
+        # The trip calls at the other stop anyway
+        closure = 'stop_ids = ["2", "3"]\ninstead = "4"\ninstead_at_start = "5"'
+        for calls, expected in (((1, 2, 4), [(1, 1), (4, 3)]), ((1, 5, 2, 1), [(1, 1), (5, 2), (1, 4)]),
+                                ((1, 2, 3, 1), [(1, 1), (4, 2), (1, 4)])):
+            self.assertEqual(self.closed(*calls, closure=closure)[0], expected)
+        with self.assertRaisesRegex(t.ScrapeError, "too many stops are closed"):
+            self.closed(1, 2, closure='stop_ids = ["2"]')
+
+    def test_a_line_can_still_use_a_closed_stop(self):
+        closure = 'stop_ids = ["2"]\ninstead = "4"\nexcept_lines = ["1"]'
+        self.assertEqual(self.closed(1, 2, 3, closure=closure)[0], [(1, 1), (2, 2), (3, 3)])
+        self.assertEqual(self.closed(1, 2, 3, closure=closure, version="002_20260901")[0], [(1, 1), (4, 2), (3, 3)])
+
+    def test_the_stop_used_instead_must_be_on_the_map(self):
+        with self.assertRaisesRegex(t.ScrapeError, "stop 9 is not on the map"):
+            self.closed(1, 2, 3, closure='stop_ids = ["2"]\ninstead = "9"')
 
     def test_the_place_counts_more_than_the_pole_number(self):
         # The pages swap the numbers of two stops, which the bus leaves in the same minute

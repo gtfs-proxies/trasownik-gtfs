@@ -28,7 +28,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from urllib.request import Request, urlopen
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 USER_AGENT = "gtfs-scraper"
 CRAWL_DELAY = 10  # Seconds, as requested by robots.txt
@@ -103,6 +103,16 @@ class FetchError(Exception):
 
 
 @dataclass(frozen=True)
+class Closure:
+    """Stops that are closed until further notice, although the timetables still have them."""
+
+    stop_ids: list
+    instead: str | None = None  # None leaves the calls out
+    instead_at_start: str | None = None  # Where a trip starts, if that is another stop
+    except_lines: list = field(default_factory=list)
+
+
+@dataclass(frozen=True)
 class Settings:
     """What differs between sites, read from a TOML file."""
 
@@ -114,13 +124,16 @@ class Settings:
     day_types: dict
     info_note: re.Pattern
     poles: dict = field(default_factory=dict)
+    positions: dict = field(default_factory=dict)
+    closed_stops: list = field(default_factory=list)
 
     @classmethod
     def load(cls, path):
         try:
             data = tomllib.loads(path.read_text(encoding="utf-8"))
             info_notes = data.pop("info_notes", [])
-            settings = cls(**data, info_note=re.compile("|".join([ROUTE_NOTE, *info_notes])))
+            closed_stops = [Closure(**closure) for closure in data.pop("closed_stops", [])]
+            settings = cls(**data, info_note=re.compile("|".join([ROUTE_NOTE, *info_notes])), closed_stops=closed_stops)
         except (OSError, tomllib.TOMLDecodeError, TypeError, re.error) as e:
             raise SettingsError(f"{path}: {e}") from e
         if not any(settings.voivodeship in codes for codes in SCHOOL_YEARS[-1]["winter"].values()):
@@ -129,10 +142,23 @@ class Settings:
             kind, _, season = service.partition(".")
             if kind not in KINDS or season and season not in SEASONS:
                 raise SettingsError(f"{path}: unknown kind of day {service!r} for {label!r}")
-        for pole, position in settings.poles.items():
-            if not (isinstance(position, list) and len(position) == 2
-                    and all(isinstance(value, float) for value in position)):
-                raise SettingsError(f"{path}: pole {pole!r} needs [latitude, longitude], not {position!r}")
+        for kind, positions in (("pole", settings.poles), ("stop", settings.positions)):
+            for key, position in positions.items():
+                if not (isinstance(position, list) and len(position) == 2
+                        and all(isinstance(value, float) for value in position)):
+                    raise SettingsError(f"{path}: {kind} {key!r} needs [latitude, longitude], not {position!r}")
+        closed = set()
+        for closure in closed_stops:
+            for values in (closure.stop_ids, closure.except_lines):
+                if not (isinstance(values, list) and all(isinstance(value, str) for value in values)):
+                    raise SettingsError(f"{path}: closed_stops needs a list of strings, not {values!r}")
+            if closed & set(closure.stop_ids):
+                raise SettingsError(f"{path}: stops closed twice: {sorted(closed & set(closure.stop_ids))}")
+            closed |= set(closure.stop_ids)
+        for closure in closed_stops:
+            for stop_id in (closure.instead, closure.instead_at_start):
+                if stop_id is not None and (not isinstance(stop_id, str) or stop_id in closed):
+                    raise SettingsError(f"{path}: {stop_id!r} cannot replace a closed stop")
         return settings
 
 
@@ -543,16 +569,25 @@ def parse_trip_page(page, name):
     return rows
 
 
-def load_poles(page, extra):
+def load_poles(page, extra, positions):
     """Return {(place, pole number): [markers]} and {place: [markers]} from the stop map.
 
     A place None holds the markers of a pole number anywhere, and those of extra, the poles from
-    the settings."""
+    the settings. Stops in positions are moved there."""
     match = re.search(r"var markers_json = (\{.*?\});", page, re.S)
     if not match:
         raise ScrapeError("no stops found on the map page")
     by_pole, by_place = defaultdict(list), defaultdict(list)
-    for marker in json.loads(match.group(1)).values():
+    markers = json.loads(match.group(1)).values()
+    for stop_id in sorted(positions.keys() - {marker["id_s"] for marker in markers}):
+        print(f"  Stop {stop_id} is not on the map: check [positions]")
+    for marker in markers:
+        if marker["id_s"] in positions:
+            lat, lng = map(str, positions[marker["id_s"]])
+            moved = distance(marker, {"lat": lat, "lng": lng})
+            print(f"  Moving {marker['name']} by {moved:.0f} m"
+                  + (", the map may be right now: check [positions]" if moved < 200 else ""))
+            marker |= {"lat": lat, "lng": lng}
         by_pole[marker["id_p"], marker["nr"]].append(marker)
         by_pole[None, marker["nr"]].append(marker)
         by_place[marker["id_p"]].append(marker)
@@ -709,6 +744,22 @@ def variants(trip, stops):
         yield trip["excluded"], keys, times
 
 
+def avoid_closed_stops(times, closures):
+    """Move calls at closed stops to the stop that buses use instead. Leave them out if there is
+    none, or if the trip calls there right before or after anyway.
+
+    closures: {stop_id: Closure} for the line of the trip."""
+    result = []
+    for i, (number, stop_id, seconds) in enumerate(times):
+        if closure := closures.get(stop_id):
+            stop_id = not result and closure.instead_at_start or closure.instead
+            neighbours = {call[1] for call in result[-1:] + times[i + 1:i + 2]}
+            if stop_id is None or neighbours & {closure.instead, closure.instead_at_start}:
+                continue
+        result.append((number, stop_id, seconds))
+    return result
+
+
 def to_seconds(times, label):
     """Convert [(stop_id, clock)] to [(sequence, stop_id, seconds)], continuing past midnight."""
     result, previous = [], None
@@ -790,7 +841,15 @@ def build_feed(site, settings, wanted, gtfs_dir):
     if len(codes) != len(set(codes.values())):
         raise ScrapeError("two lines have codes that differ only in leading zeros")
     periods = validity_periods(site, timetables)
-    by_pole, by_place = load_poles(site.get("mapa.html", versioned=False), settings.poles)
+    by_pole, by_place = load_poles(site.get("mapa.html", versioned=False), settings.poles, settings.positions)
+    markers = {marker["id_s"]: marker for place in by_place.values() for marker in place}
+    for closure in settings.closed_stops:
+        for stop_id in {closure.instead, closure.instead_at_start} - {None}:
+            if stop_id not in markers:
+                raise ScrapeError(f"stop {stop_id} is not on the map, but closed_stops needs it")
+        for stop_id in closure.stop_ids:
+            if stop_id not in markers:
+                print(f"  Stop {stop_id} is not on the map: check closed_stops")
 
     stops, routes, trip_rows, time_rows, services = {}, {}, [], [], {}
     problems = []
@@ -812,8 +871,16 @@ def build_feed(site, settings, wanted, gtfs_dir):
         stops.update(line_stops)
         routes[line] = {"route_id": line, "agency_id": settings.agency_id, "route_short_name": timetable.name,
                         "route_long_name": f"Linia {timetable.name}", "route_type": "3"}
+        closures = {stop_id: closure for closure in settings.closed_stops if line not in closure.except_lines
+                    for stop_id in closure.stop_ids}
         for (direction, number), trip in sorted(trips.items()):
             for excluded, only, times in variants(trip, stops):
+                times = avoid_closed_stops(times, closures)
+                if len(times) < 2:
+                    raise ScrapeError(f"{version} direction {direction} trip {number}: too many stops are closed")
+                for _, stop_id, _ in times:
+                    if stop_id not in stops:
+                        stops[stop_id] = stop_row(markers[stop_id], markers[stop_id]["name"])
                 keys = [f"x{key}" for key in sorted(excluded)] + [f"only{key}" for key in sorted(only or ())]
                 until = [f"to{last_day:%Y%m%d}"] if last_day < SCHOOL_YEARS[-1]["end"] else []
                 service_id = "-".join([trip["service"], f"{first_day:%Y%m%d}", *until, *keys])
@@ -834,6 +901,9 @@ def build_feed(site, settings, wanted, gtfs_dir):
     if problems:
         raise ScrapeError(f"no feed written, problems with lines: {', '.join(problems)}")
 
+    used = {row["stop_id"] for row in time_rows}
+    for stop_id in {stop_id for closure in settings.closed_stops for stop_id in closure.stop_ids} - used:
+        stops.pop(stop_id, None)
     date_rows = [{"service_id": service_id, "date": f"{day:%Y%m%d}", "exception_type": "1"}
                  for service_id, days in sorted(services.items()) for day in days]
 

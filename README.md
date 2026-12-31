@@ -39,9 +39,20 @@ info_notes = ['możliwość dojazdu do ']
 # Optional: positions of poles that are missing from the site's stop map, by pole number
 [poles]
 "68" = [53.352986, 15.018783]
+
+# Optional: positions of stops that the map shows in the wrong place, by stop_id
+[positions]
+"268" = [50.6226, 19.4709]
+
+# Optional: stops that are closed although the timetables still have them, by stop_id
+[[closed_stops]]
+stop_ids = ["2", "255"]
+instead = "4"           # Without this, the calls are left out
+instead_at_start = "3"  # Where a trip starts, if that is another stop
+except_lines = ["281"]  # Line codes that still stop there
 ```
 
-Every heading above the departures of a stop needs a line in `day_types`. All settings except `info_notes` and `poles` are required. [examples/24-Jedzmy-Razem.toml](examples/24-Jedzmy-Razem.toml) is a complete file.
+Every heading above the departures of a stop needs a line in `day_types`. All settings that are not marked as optional are required. [examples/24-Jedzmy-Razem.toml](examples/24-Jedzmy-Razem.toml) is a complete file.
 
 | Kind | Days |
 | --- | --- |
@@ -63,6 +74,8 @@ If the script finds anything it does not recognise, such as a new footnote or da
 
 - **Several timetables for one line:** a timetable ends when the next one of its line starts, or on its own last day if it has one. The first day comes from the front page if it is given there, because a timetable that returns after a diversion keeps its old date in the address.
 - **Poles with a new ID:** some sites use two internal IDs for one stop, and the map has only one of them. The pole is then found by its number, if the first word of the name is also the same. A pole that is not on the map at all needs a position in the settings, and gets the `stop_id` `pole-<number>`.
+- **Closed stops:** a call moves to the stop in `instead` at the same time. It is left out if the trip calls there right before or after anyway. The site's notices about closures are not read, so remove the setting by hand when a stop opens again.
+- **Misplaced stops:** the script reports how far it moves each stop. If that is less than 200 m, the map may have been corrected, and the setting is no longer needed.
 - **Extended timetables:** the last day is read again when it is less than 14 days away.
 - **Lines with the same number:** an operator can have several lines `7` in different towns. `route_id` is therefore the line code (`B07`, `CH07`), and `route_short_name` is the number that passengers see.
 

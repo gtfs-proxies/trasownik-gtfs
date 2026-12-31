@@ -34,3 +34,21 @@ info_notes = [
 "Niedziele i święta - w maju i we wrześniu" = "SUNDAY.MAYSEP"
 "Niedziele i święta - w czerwcu, lipcu i sierpniu" = "SUNDAY.JUNAUG"
 "Soboty, niedziele i święta" = "WEEKEND"
+
+# Corrections of the site, by stop_id. Remove them when they are no longer needed, see the README of the feed.
+# Stops that the map shows in the wrong place, with the position where buses were seen
+[positions]
+"268" = [50.6226, 19.4709]  # Łutowiec: between its two poles on the road that line 11 takes, 1.4 km away
+"327" = [50.6792, 19.3533]  # Suliszowice Podlesie: where line 15 waits before it leaves, 440 m away
+
+# Plac Dworcowy I and II in Myszków, since 2026-04-14: buses use 3 Maja MDK. Not certain for line
+# 281, whose buses were hardly seen there.
+[[closed_stops]]
+stop_ids = ["2", "255"]
+instead = "4"
+instead_at_start = "3"
+except_lines = ["281"]
+
+# 11 Listopada I and II in Zawiercie, since 2026-07-20: detour by Andersa and Szeroka
+[[closed_stops]]
+stop_ids = ["791", "792", "793"]
