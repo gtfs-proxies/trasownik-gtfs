@@ -118,7 +118,10 @@ def note(code, text):
 
 
 def trip_page(calls):
-    return "".join(f'<a href="przystanek-{place}.html">{name}</a><font>{clock}</font>' for place, name, clock in calls)
+    """calls: (place, name, time) or (place, name, time, pole number)"""
+    return "".join((f'<div class="sprite-nr-slupka"><a href="#">{pole[0]}</a></div>' if pole else "")
+                   + f'<a href="przystanek-{place}.html">{name}</a><font>{clock}</font>'
+                   for place, name, clock, *pole in calls)
 
 
 class PageTests(unittest.TestCase):
@@ -182,6 +185,14 @@ class PageTests(unittest.TestCase):
         self.assertEqual([d[:3] for d in stop["departures"]],
                          [(1, "WEEKDAY", "05:25"), (2, "WEEKDAY", "05:55"), (3, "SATURDAY", "06:08")])
 
+    def test_bullets_are_told_apart_by_colour(self):
+        red, blue = (f"<font color={colour}><strong>&#149</strong></font>" for colour in ("#ff0000", "#0099FF"))
+        page = stop_page(1, "Rynek", blocks({"Soboty": [link(1, "06:59", "P" + red), link(2, "07:59", blue)]}),
+                         note("P", "kurs do: Pętla") + note(red, "nie kursuje 25 grudnia 2026 roku")
+                         + note(blue, "nie kursuje 24 grudnia 2026 roku"))
+        stop = t.parse_stop_page(page, "page", load_settings())
+        self.assertEqual([d[3] for d in stop["departures"]], [{"20261225"}, {"20261224"}])
+
     def test_stop_page_that_cannot_be_read_in_full(self):
         settings = load_settings()
         broken = link(2, "8 rano")
@@ -205,8 +216,21 @@ class NoteTests(unittest.TestCase):
         self.assertEqual(self.parse("nie kursuje w dniach 25 grudnia i 1 stycznia"), ({"1225", "0101"}, []))
         self.assertEqual(self.parse("nie kursuje w dniach: Święta Wielkanocne"),
                          ({"easter0", "easter1"}, []))
+        self.assertEqual(self.parse("nie kursuje 24, 25 grudnia 2026 roku i 1 stycznia 2027 roku"),
+                         ({"20261224", "20261225", "20270101"}, []))
         self.assertEqual(self.parse("nie kursuje w piątki"), ({"weekday4"}, []))
         self.assertEqual(self.parse("kursuje w okresie od 01.05. do 30.09."), ({"outside0501to0930"}, []))
+
+    def test_notes_that_cannot_be_read_in_full(self):
+        for text in ("nie kursuje w ferie", "nie kursuje 24 grudnia 2026 roku po godzinie 17", "nie kursuje 24 grudnia 26 roku"):
+            with self.assertRaises(t.ScrapeError, msg=text):
+                self.parse(text)
+
+    def test_dates_with_and_without_a_year(self):
+        for keys, day, expected in (({"1224"}, date(2027, 12, 24), True), ({"20261224"}, date(2026, 12, 24), True),
+                                    ({"20261224"}, date(2027, 12, 24), False), ({"holiday"}, date(2026, 12, 25), True),
+                                    ({"holiday"}, date(2026, 12, 27), False)):
+            self.assertEqual(t.matches(keys, day), expected, (keys, day))
 
     def test_part_of_the_year(self):
         summer, winter = {"outside0501to0930"}, {"outside1001to0430"}
@@ -217,6 +241,8 @@ class NoteTests(unittest.TestCase):
 
     def test_remarks(self):
         self.assertEqual(t.parse_remarks("W dniu 25 grudnia (Boże Narodzenie) - linia nie kursuje."), {"1225"})
+        self.assertEqual(t.parse_remarks("W soboty, niedziele i święta linia nie kursuje."),
+                         {"weekday5", "weekday6", "holiday"})
         sundays = ("Niedziele handlowe w 2026 roku : 25 stycznia, 29 marca, 26 kwietnia, 28 czerwca, 30 sierpnia "
                    "oraz 6, 13 i 20 grudnia")
         self.assertEqual(t.parse_remarks(sundays), set())
@@ -258,7 +284,9 @@ class SettingsTests(unittest.TestCase):
     def test_mistakes(self):
         for old, new, message in (('"24"', '"śląskie"', "unknown voivodeship"), ('"SCHOOL"', '"SCHOL"', "unknown kind of day"),
                                   ('"SCHOOL"', '"SCHOOL.MAY"', "unknown kind of day"), ("agency_id", "agency", "agency"),
-                                  ("[day_types]", "[day_types", "trasownik.toml")):
+                                  ("[day_types]", "[day_types", "trasownik.toml"),
+                                  ("[day_types]", "[poles]\n1 = [50, 19]\n[day_types]", "pole '1' needs"),
+                                  ("[day_types]", "[poles]\n1 = [50.0]\n[day_types]", "pole '1' needs")):
             with self.assertRaisesRegex(t.SettingsError, message):
                 load_settings(SETTINGS.replace(old, new))
 
@@ -283,10 +311,25 @@ class FeedTests(unittest.TestCase):
         self.save(f"rozklad-{version}-1-1.html", stop_page(1, "Rynek", blocks({label: [link(1, "23:50")]})))
         self.save(f"kurs-{version}-1-1.html", trip_page([(1, "Rynek", "23:50"), (2, "Pętla", "00:10")]))
 
-    def build(self, *rows, lines=()):
+    def markers(self, *markers):
+        """markers: (stop_id, place, pole number, name)"""
+        self.save("mapa.html", "var markers_json = " + json.dumps({
+            stop_id: {"id_s": stop_id, "id_p": place, "nr": pole, "name": name, "lat": "50.0", "lng": "19.0"}
+            for stop_id, place, pole, name in markers}) + ";")
+
+    def line_with_poles(self, version, *calls):
+        """A line with one trip. calls: (place on the stop page, place on the trip page, name, time, pole number)"""
+        self.save(f"start-{version}-1.html", line_page(version, [name for _, _, name, _, _ in calls]))
+        for n, (place, _, name, clock, pole) in enumerate(calls[:-1], 1):
+            self.save(f"rozklad-{version}-{n}-1.html", stop_page(
+                place, name, blocks({"Dni robocze": [link(1, clock)]}),
+                before=f'<div class="sprite-nr-slupka"><a href="#">{pole}</a></div>'))
+        self.save(f"kurs-{version}-1-1.html", trip_page([(place, name, clock, pole) for _, place, name, clock, pole in calls]))
+
+    def build(self, *rows, lines=(), settings=SETTINGS):
         self.save("index.html", index_page(*rows))
         with contextlib.redirect_stdout(io.StringIO()):
-            t.build_feed(self.site, load_settings(), set(lines), self.work / "gtfs")
+            t.build_feed(self.site, load_settings(settings), set(lines), self.work / "gtfs")
         feed = {}
         for path in (self.work / "gtfs").iterdir():
             with open(path, encoding="utf-8", newline="") as f:
@@ -349,6 +392,44 @@ class FeedTests(unittest.TestCase):
         self.line("007_20260801", validity("01.09.2026"))
         with self.assertRaisesRegex(t.ScrapeError, "two timetables that start on 2026-09-01"):
             self.build(("007_20260901", "7", ""), ("007_20260801", "7", ""))
+
+    def test_places_with_a_new_id_are_found_by_pole_number(self):
+        self.markers(("10", "1", "80", "Rynek"), ("11", "2", "81", "Pogodna - Szkoła"), ("12", "3", "81", "Długa"),
+                     ("13", "4", "99", "Pętla - początkowy"))
+        self.line_with_poles("001_20260901", (1, 101, "Rynek", "10:00", 80), (102, 2, "Pogodna", "10:05", 81),
+                             (0, 104, "Pętla - końcowy", "10:09", 99))
+        feed = self.build(("001_20260901", "1", ""))
+        self.assertEqual([r["stop_id"] for r in feed["stop_times"]], ["10", "11", "13"])
+        self.assertEqual([r["stop_name"] for r in feed["stops"]], ["Rynek", "Pogodna", "Pętla - końcowy"])
+
+    def test_a_pole_number_at_another_stop_is_not_enough(self):
+        self.markers(("10", "1", "80", "Rynek"), ("11", "2", "81", "Długa"))
+        self.line_with_poles("001_20260901", (1, 1, "Rynek", "10:00", 80), (0, 3, "Pogodna", "10:05", 81))
+        rows = ("001_20260901", "1", "")
+        with self.assertRaisesRegex(t.ScrapeError, "problems with lines: 1$"):
+            self.build(rows)
+        feed = self.build(rows, settings=SETTINGS.replace("[day_types]", "[poles]\n81 = [50.5, 19.5]\n[day_types]"))
+        self.assertEqual([(r["stop_id"], r["stop_code"], r["stop_name"], r["stop_lat"], r["stop_lon"]) for r in feed["stops"]],
+                         [("10", "80", "Rynek", "50.0", "19.0"), ("pole-81", "81", "Pogodna", "50.5", "19.5")])
+
+    def test_the_place_counts_more_than_the_pole_number(self):
+        # The pages swap the numbers of two stops, which the bus leaves in the same minute
+        self.markers(("10", "1", "80", "Rynek 01"), ("11", "2", "81", "Rynek 02"), ("12", "3", "82", "Pętla"))
+        self.line_with_poles("001_20260901", (1, 1, "Rynek 01", "10:00", 81), (2, 2, "Rynek 02", "10:00", 80),
+                             (3, 3, "Pętla", "10:09", 82))
+        self.save("kurs-001_20260901-1-1.html", trip_page([(1, "Rynek 01", "10:00", 80), (2, "Rynek 02", "10:00", 81),
+                                                           (3, "Pętla", "10:09", 82)]))
+        feed = self.build(("001_20260901", "1", ""))
+        self.assertEqual([r["stop_id"] for r in feed["stop_times"]], ["10", "11", "12"])
+
+    def test_trip_pages_must_match_the_stop_pages(self):
+        self.markers(("10", "1", "80", "Rynek"), ("11", "2", "81", "Długa"), ("12", "3", "82", "Pętla"))
+        self.line_with_poles("001_20260901", (1, 1, "Rynek", "10:00", 80), (2, 2, "Długa", "10:05", 81),
+                             (3, 3, "Pętla", "10:09", 82))
+        self.save("kurs-001_20260901-1-1.html", trip_page([(1, "Rynek", "10:00", 80), (2, "Długa", "10:06", 81),
+                                                           (3, "Pętla", "10:09", 82)]))
+        with self.assertRaisesRegex(t.ScrapeError, "problems with lines: 1$"):
+            self.build(("001_20260901", "1", ""))
 
     def test_every_problem_is_reported_and_no_feed_is_written(self):
         self.line("001_20260901", label="Wigilia")

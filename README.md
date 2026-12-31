@@ -35,9 +35,13 @@ info_notes = ['możliwość dojazdu do ']
 "Od poniedziałku do piątku (oprócz świąt)" = "WEEKDAY"
 "Od poniedziałku do piątku - w dni nauki szkolnej" = "SCHOOL"
 "Soboty - w maju i we wrześniu (oprócz świąt)" = "SATURDAY.MAYSEP"
+
+# Optional: positions of poles that are missing from the site's stop map, by pole number
+[poles]
+"68" = [53.352986, 15.018783]
 ```
 
-Every heading above the departures of a stop needs a line in `day_types`. All settings except `info_notes` are required. [examples/24-Jedzmy-Razem.toml](examples/24-Jedzmy-Razem.toml) is a complete file.
+Every heading above the departures of a stop needs a line in `day_types`. All settings except `info_notes` and `poles` are required. [examples/24-Jedzmy-Razem.toml](examples/24-Jedzmy-Razem.toml) is a complete file.
 
 | Kind | Days |
 | --- | --- |
@@ -58,6 +62,7 @@ The stops and times of a trip come from its own page. The stop pages add the day
 If the script finds anything it does not recognise, such as a new footnote or day type, it lists the lines with problems and writes no feed. The last published feed then stays in place.
 
 - **Several timetables for one line:** a timetable ends when the next one of its line starts, or on its own last day if it has one. The first day comes from the front page if it is given there, because a timetable that returns after a diversion keeps its old date in the address.
+- **Poles with a new ID:** some sites use two internal IDs for one stop, and the map has only one of them. The pole is then found by its number, if the first word of the name is also the same. A pole that is not on the map at all needs a position in the settings, and gets the `stop_id` `pole-<number>`.
 - **Extended timetables:** the last day is read again when it is less than 14 days away.
 - **Lines with the same number:** an operator can have several lines `7` in different towns. `route_id` is therefore the line code (`B07`, `CH07`), and `route_short_name` is the number that passengers see.
 
@@ -68,7 +73,7 @@ If the script finds anything it does not recognise, such as a new footnote or da
 3. Before adding a footnote to `info_notes`, make sure that it does not change on which days or to which stops the trip runs. If it does, `parse_note` must learn it.
 4. Sites on the same server share its limit, so never crawl two of them at the same time. Jedźmy Razem, Gryf, Argos, Wieluń and Żory are on one server.
 
-So far, only Jedźmy Razem has been built in full. For Gryf, Argos, Wieluń, Stargard, Żory and Płock, the script has read the front page and one or two pages of each other kind.
+So far, Jedźmy Razem and Stargard have been built in full. For Gryf, Argos, Wieluń, Żory and Płock, the script has read the front page and one or two pages of each other kind.
 
 ## Maintenance
 

@@ -23,12 +23,12 @@ import sys
 import time
 import tomllib
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
 from urllib.request import Request, urlopen
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 USER_AGENT = "gtfs-scraper"
 CRAWL_DELAY = 10  # Seconds, as requested by robots.txt
@@ -113,6 +113,7 @@ class Settings:
     agency_name: str
     day_types: dict
     info_note: re.Pattern
+    poles: dict = field(default_factory=dict)
 
     @classmethod
     def load(cls, path):
@@ -128,6 +129,10 @@ class Settings:
             kind, _, season = service.partition(".")
             if kind not in KINDS or season and season not in SEASONS:
                 raise SettingsError(f"{path}: unknown kind of day {service!r} for {label!r}")
+        for pole, position in settings.poles.items():
+            if not (isinstance(position, list) and len(position) == 2
+                    and all(isinstance(value, float) for value in position)):
+                raise SettingsError(f"{path}: pole {pole!r} needs [latitude, longitude], not {position!r}")
         return settings
 
 
@@ -238,8 +243,10 @@ def runs_on(service, day, voivodeship):
 
 
 def date_keys(day):
-    """Keys that footnotes use for a day, such as '1224', 'easter0' or 'weekday4'."""
-    keys = {f"{day:%m%d}", f"easter{(day - easter(day.year)).days}", f"weekday{day.weekday()}"}
+    """Keys that footnotes use for a day, such as '1224', '20261224', 'easter0' or 'weekday4'."""
+    keys = {f"{day:%m%d}", f"{day:%Y%m%d}", f"easter{(day - easter(day.year)).days}", f"weekday{day.weekday()}"}
+    if is_public_holiday(day):
+        keys.add("holiday")
     if is_public_holiday(day) or day.weekday() == 6 and not is_trading_sunday(day):
         keys.add("nontrading")
     return keys
@@ -291,8 +298,9 @@ def parse_note(note, stop, info_note):
 
 
 def parse_excluded_dates(note):
-    """Parse 'nie kursuje w dniu 24 grudnia (Wigilia)' into {'1224'}."""
-    match = re.fullmatch(r"nie kursuje w dni(?:u|ach):? (.+?)\.?", note)
+    """Parse 'nie kursuje w dniu 24 grudnia (Wigilia)' into {'1224'}, and
+    'nie kursuje 24 grudnia 2026 roku' into {'20261224'}."""
+    match = re.fullmatch(r"nie kursuje (?:w dni(?:u|ach):? )?(.+?)\.?", note)
     if not match:
         raise ScrapeError(f"unknown footnote: {note!r}")
     rest = re.sub(r"\([^)]*\)", " ", match.group(1))
@@ -300,10 +308,11 @@ def parse_excluded_dates(note):
 
     def take(m):
         month = MONTHS.index(m.group(2)) + 1
-        dates.update(f"{month:02d}{int(d):02d}" for d in re.findall(r"\d+", m.group(1)))
+        year = m.group(3) or ""
+        dates.update(f"{year}{month:02d}{int(d):02d}" for d in re.findall(r"\d+", m.group(1)))
         return " "
 
-    rest = re.sub(rf"(\d{{1,2}}(?:\s*(?:,|i|oraz)\s*\d{{1,2}})*)\s+({'|'.join(MONTHS)})", take, rest)
+    rest = re.sub(rf"(\d{{1,2}}(?:\s*(?:,|i|oraz)\s*\d{{1,2}})*)\s+({'|'.join(MONTHS)})(?: (\d{{4}}) roku)?", take, rest)
     for name, days in EASTER_DAYS.items():
         if name in rest:
             rest = rest.replace(name, " ")
@@ -319,6 +328,9 @@ def parse_remarks(remarks):
     if trading:
         check_trading_sundays(int(trading.group(1)), trading.group(2))
         return set()
+    days = re.fullmatch(r"W (.+) linia nie kursuje\.?", remarks)
+    if days and set(names := re.split(r", | i | oraz ", days.group(1))) <= {*WEEKDAYS, "święta"}:
+        return {"holiday" if name == "święta" else f"weekday{WEEKDAYS.index(name)}" for name in names}
     dates = set()
     for remark in filter(None, (r.strip() for r in re.split(r"(?<=nie kursuje)\.", remarks))):
         match = re.fullmatch(r"W (dniu|dniach) (.+?) - linia nie kursuje", remark)
@@ -347,14 +359,14 @@ def parse_legend(section):
 
 
 def code_key(markup):
-    return text_of(re.sub(r"<font color=[\"']?([#\w]+)[\"']?>\s*(.*?)\s*</font>", r"\2\1", markup))
+    return text_of(re.sub(r"<font color=[\"']?([#\w]+)[\"']?>\s*(.*?)\s*</font>", r"\2\1", markup)).replace(" ", "")
 
 
 def split_codes(markup, legend):
     """Split 'P<font color=red>●</font>' into the codes listed in the legend.
 
     Notes without a code apply to every departure."""
-    rest = code_key(markup).replace(" ", "")
+    rest = code_key(markup)
     codes = [code for code in legend if not code]
     while rest:
         code = max((c for c in legend if c and rest.startswith(c)), key=len, default=None)
@@ -520,29 +532,42 @@ def list_departures(body, name):
 
 
 def parse_trip_page(page, name):
-    """Return [(place, name, clock)] for every stop of a trip, including the last one."""
-    rows = [(place, text_of(stop), clock) for place, stop, clock in
-            re.findall(r'przystanek-(\d+)\.html">(.*?)</a>.*?(\d\d:\d\d)</font>', page, re.S)]
+    """Return [(place, pole number, name, clock)] for every stop of a trip, including the last one.
+
+    Only some sites show pole numbers here, elsewhere they are empty."""
+    rows = [(place, text_of(pole), text_of(stop), clock) for pole, place, stop, clock in
+            re.findall(r'(?:<div class="sprite-nr-slupka">((?:(?!</div>).)*)</div>)?<a href="przystanek-(\d+)\.html">'
+                       r'(.*?)</a>.*?(\d\d:\d\d)</font>', page, re.S)]
     if len(rows) != page.count("przystanek-") or len(rows) < 2:
         raise ScrapeError(f"{name}: read {len(rows)} of {page.count('przystanek-')} stops")
     return rows
 
 
-def load_poles(page):
-    """Return {(place, pole number): marker} and {place: [markers]} from the stop map."""
+def load_poles(page, extra):
+    """Return {(place, pole number): [markers]} and {place: [markers]} from the stop map.
+
+    A place None holds the markers of a pole number anywhere, and those of extra, the poles from
+    the settings."""
     match = re.search(r"var markers_json = (\{.*?\});", page, re.S)
     if not match:
         raise ScrapeError("no stops found on the map page")
     by_pole, by_place = defaultdict(list), defaultdict(list)
     for marker in json.loads(match.group(1)).values():
         by_pole[marker["id_p"], marker["nr"]].append(marker)
+        by_pole[None, marker["nr"]].append(marker)
         by_place[marker["id_p"]].append(marker)
+    for pole, (lat, lng) in extra.items():
+        by_pole[None, pole].append({"id_s": f"pole-{pole}", "nr": pole, "lat": str(lat), "lng": str(lng), "name": None})
     return by_pole, by_place
 
 
 def stop_row(marker, name):
     return {"stop_id": marker["id_s"], "stop_code": marker["nr"], "stop_name": name,
             "stop_lat": marker["lat"], "stop_lon": marker["lng"]}
+
+
+def first_word(name):
+    return re.match(r"\W*(\w*)", name).group(1).casefold()
 
 
 def distance(a, b):
@@ -556,9 +581,16 @@ def distance(a, b):
 def locate(stop, by_pole, by_place):
     """Find the marker of a stop page, using the lowest ID if several match."""
     candidates = by_pole.get((stop["place"], stop["pole"])) or by_place.get(stop["place"])
+    if not candidates and stop["pole"]:
+        # The place got a new ID that the map does not have. Pole numbers can repeat, so check the name.
+        same_number = by_pole.get((None, stop["pole"]), [])
+        candidates = [m for m in same_number if m["name"] and first_word(m["name"]) == first_word(stop["name"])]
+        if candidates:
+            print(f"  {stop['name']} ({stop['place']}) is not on the map, using pole {stop['pole']} {candidates[0]['name']}")
+        candidates = candidates or [m for m in same_number if not m["name"]]
     if not candidates:
-        raise ScrapeError(f"no coordinates for {stop['name']} ({stop['place']})")
-    candidates = sorted(candidates, key=lambda m: int(m["id_s"]))
+        raise ScrapeError(f"no coordinates for {stop['name']} ({stop['place']}, pole {stop['pole'] or 'unknown'})")
+    candidates = sorted(candidates, key=lambda m: numbers_first(m["id_s"]))
     spread = max(distance(candidates[0], c) for c in candidates)
     if len(candidates) > 1:
         print(f"  Ambiguous pole {stop['name']} {stop['pole'] or '(no number)'}: "
@@ -573,7 +605,7 @@ def scrape_line(site, version, settings, by_pole, by_place):
     overview = parse_overview(site.get(f"start-{version}-1.html"), version)
 
     stops, trips, line_excluded = {}, {}, set()
-    poles = {}  # (direction, place) and place: stop_id, the first one this line uses there
+    poles = {}  # (direction, place) and place: stop_id, the first one this line uses there. (place, pole): stop_id
     for direction, numbers in sorted(overview.items()):
         for number, (_, has_page) in sorted(numbers.items()):
             if not has_page:
@@ -593,7 +625,7 @@ def scrape_line(site, version, settings, by_pole, by_place):
                     raise ScrapeError(f"{name}: trip {trip} is both {entry['service']} and {service}")
                 entry["excluded"].append(excluded)
                 entry["changes"] |= changes
-                entry["departures"][stop["place"], clock].append(stop_id)
+                entry["departures"][clock].append((stop["place"], stop["pole"], stop_id))
 
     names = {row["stop_name"]: stop_id for stop_id, row in stops.items()}
     for (direction, trip), entry in sorted(trips.items()):
@@ -602,13 +634,19 @@ def scrape_line(site, version, settings, by_pole, by_place):
         url = f"kurs.php?kat={version}&kier={direction}&nr={entry['first']}&kurs={trip}&a=1"
         listed = {name for name, _ in overview[direction].values()}
         times = []
-        for place, name, clock in parse_trip_page(site.get(page, url=url), page):
-            departures = entry["departures"][place, clock]
-            if departures:
-                stop_id = departures.pop(0)
+        for place, pole, name, clock in parse_trip_page(site.get(page, url=url), page):
+            stop_id = take_departure(entry["departures"][clock], place, pole)
+            if stop_id is not None:
+                pass
             elif name not in listed:
                 raise ScrapeError(f"{page}: stop {name} is not on the line")
-            else:  # The bus only arrives here, so no stop page tells the pole
+            elif pole:  # The bus only arrives here
+                stop_id = poles.get((place, pole))
+                if stop_id is None:
+                    marker = locate({"place": place, "pole": pole, "name": name}, by_pole, by_place)
+                    stop_id = poles[place, pole] = marker["id_s"]
+                    stops.setdefault(stop_id, stop_row(marker, name))
+            else:  # The same, but nothing tells the pole
                 stop_id = (poles.get((direction, place)) or poles.get(place)
                            or names.get(name.removesuffix(" (p.)")))  # Arrival before a longer stay
                 if stop_id is None:
@@ -623,6 +661,19 @@ def scrape_line(site, version, settings, by_pole, by_place):
             if stop not in {row["stop_name"] for row in stops.values()}:
                 raise ScrapeError(f"{version}: footnote names an unknown stop {stop!r}")
     return stops, trips
+
+
+def take_departure(departures, place, pole):
+    """Remove the departure from a stop and return its stop_id, or None if there is none.
+
+    The two kinds of pages can give a place different IDs, but its pole number is the same."""
+    match = next((d for d in departures if d[0] == place), None)
+    if match is None and pole:
+        match = next((d for d in departures if d[1] == pole), None)
+    if match is None:
+        return None
+    departures.remove(match)
+    return match[2]
 
 
 def whole_trip_excluded(entry, label):
@@ -721,9 +772,9 @@ def write_csv(path, rows):
     print(f"  {path.name}: {len(rows)} rows")
 
 
-def line_order(line):
+def numbers_first(name):
     """Numbers first, by value."""
-    return (0, int(line), "") if line.isdecimal() else (1, 0, line)
+    return (0, int(name), "") if name.isdecimal() else (1, 0, name)
 
 
 def build_feed(site, settings, wanted, gtfs_dir):
@@ -739,7 +790,7 @@ def build_feed(site, settings, wanted, gtfs_dir):
     if len(codes) != len(set(codes.values())):
         raise ScrapeError("two lines have codes that differ only in leading zeros")
     periods = validity_periods(site, timetables)
-    by_pole, by_place = load_poles(site.get("mapa.html", versioned=False))
+    by_pole, by_place = load_poles(site.get("mapa.html", versioned=False), settings.poles)
 
     stops, routes, trip_rows, time_rows, services = {}, {}, [], [], {}
     problems = []
@@ -791,8 +842,8 @@ def build_feed(site, settings, wanted, gtfs_dir):
     write_csv(gtfs_dir / "agency.txt", [{
         "agency_id": settings.agency_id, "agency_name": settings.agency_name, "agency_url": settings.url,
         "agency_timezone": "Europe/Warsaw", "agency_lang": "pl"}])
-    write_csv(gtfs_dir / "stops.txt", [stops[k] for k in sorted(stops, key=int)])
-    write_csv(gtfs_dir / "routes.txt", [routes[k] for k in sorted(routes, key=line_order)])
+    write_csv(gtfs_dir / "stops.txt", [stops[k] for k in sorted(stops, key=numbers_first)])
+    write_csv(gtfs_dir / "routes.txt", [routes[k] for k in sorted(routes, key=numbers_first)])
     write_csv(gtfs_dir / "trips.txt", trip_rows)
     write_csv(gtfs_dir / "stop_times.txt", time_rows)
     write_csv(gtfs_dir / "calendar_dates.txt", date_rows)
